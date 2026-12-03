@@ -183,6 +183,7 @@ typedef struct {
 } env_t;
 static env_t env;
 static time_t env_next;
+static time_t log_flush_next;
 
 // ---- LVGL objects ----
 static lv_obj_t* hdr_label;
@@ -782,6 +783,7 @@ static void health_bump(int field) {   // 0 = boot, 1 = fetch fail, 2 = fetch ok
 // type 0 = predicted arrival (sighted within 4 min), type 1 = confirmed
 // (tracked close bus left the feed: vehicle-id roll or 2-poll silence)
 #define LOG_DAYS_KEEP  60
+#define LOG_FLUSH_SECS 60   // buffered log events flush once a minute
 #define LOG_DAY_BYTES  2048
 
 static nvs_handle_t log_nvs;
@@ -825,37 +827,57 @@ static void log_prune(void) {
     nvs_commit(log_nvs);
 }
 
-// event = (route_idx<<11) | minute_of_day, 2 bytes
+// ---- arrival logging (NVS, one blob per day) ----
+// events are BUFFERED in RAM and flushed as one blob rewrite per minute:
+// the old per-event rewrite churned ~600 × 2 KB rewrites a day, fragmenting
+// the NVS pages until the growing blob no longer fit a contiguous run —
+// small writes (health markers) kept succeeding while the day blob failed,
+// truncating whole days on a board that never rebooted (boots=0, fetch-ok
+// all day: the partition was healthy, the allocation pattern was not).
+static uint8_t log_pend[LOG_DAY_BYTES];
+static size_t log_pend_len;
+static int log_pend_day;   // yyyymmdd of the buffered events: a flush after
+                           // midnight must write to the EVENTS' day, not now's
+
+static void log_flush(void) {
+    if (!log_nvs || log_pend_len == 0) return;
+    char key[16];
+    snprintf(key, sizeof(key), "d%08d", log_pend_day);
+    uint8_t blob[LOG_DAY_BYTES];
+    size_t len = sizeof(blob);
+    if (nvs_get_blob(log_nvs, key, blob, &len) != ESP_OK) len = 0;
+    if (len + log_pend_len > sizeof(blob)) {
+        log_full = 1;               // day full: drop the overflow
+        log_pend_len = 0;
+        return;
+    }
+    memcpy(blob + len, log_pend, log_pend_len);
+    len += log_pend_len;
+    if (nvs_set_blob(log_nvs, key, blob, len) != ESP_OK) {
+        log_prune();                // free old days and retry once
+        if (nvs_set_blob(log_nvs, key, blob, len) != ESP_OK) {
+            log_full = 1;
+            return;                 // keep the buffer: retried next flush
+        }
+    }
+    nvs_commit(log_nvs);
+    log_pend_len = 0;
+}
+
 static void log_arrival(int route_idx, time_t arrival_ts, int type) {
     if (!log_nvs) return;
     struct tm t;
     localtime_r(&arrival_ts, &t);
-    char key[16];
-    snprintf(key, sizeof(key), "d%04d%02d%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
-    uint8_t blob[LOG_DAY_BYTES];
-    size_t len = sizeof(blob);
-    if (nvs_get_blob(log_nvs, key, blob, &len) != ESP_OK) len = 0;
-    if (len >= sizeof(blob) - 2) {
-        log_full = 1;
-        return;  // day full
-    }
     int minute = t.tm_hour * 60 + t.tm_min;
     // bit 15 flags a public holiday (learner/analysis bucket these days
     // separately without needing an external calendar)
     uint16_t ev = (uint16_t)((type << 14) | (route_idx << 11) | (minute & 0x7FF));
     if (is_holiday(arrival_ts)) ev |= (1 << 15);
-    blob[len++] = ev & 0xFF;
-    blob[len++] = ev >> 8;
-    if (nvs_set_blob(log_nvs, key, blob, len) != ESP_OK) {
-        // likely the partition is at its edge (stale days + the growing
-        // blob): prune and retry once before giving up on this event
-        log_prune();
-        if (nvs_set_blob(log_nvs, key, blob, len) != ESP_OK) {
-            log_full = 1;
-            return;
-        }
-    }
-    nvs_commit(log_nvs);
+    if (log_pend_len == 0)
+        log_pend_day = (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
+    if (log_pend_len + 2 > sizeof(log_pend)) log_flush();
+    log_pend[log_pend_len++] = ev & 0xFF;
+    log_pend[log_pend_len++] = ev >> 8;
     ESP_LOGI(TAG, "logged arrival: route %d at %02d:%02d (%s)",
              ROWS[route_idx].number, minute / 60, minute % 60,
              type ? "confirmed" : "predicted");
@@ -1818,6 +1840,10 @@ static void refresh_task(void* arg) {
             fetch_holidays();
             holi_next = now;
         }
+        if (now - log_flush_next >= LOG_FLUSH_SECS) {
+            log_flush();
+            log_flush_next = now;
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -1863,6 +1889,7 @@ void app_main(void) {
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     env_next = kst_now() - ENV_REFRESH_SECS;  // first env fetch on the first loop pass
+    log_flush_next = kst_now() + LOG_FLUSH_SECS;
     holiday_load();                            // cached holidays from NVS
     holi_next = kst_now() - HOLIDAY_REFRESH_SECS;  // refresh on the first loop pass
 
