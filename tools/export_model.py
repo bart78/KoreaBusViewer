@@ -88,9 +88,9 @@ def main():
         '73':  {'hw_commute': 11, 'hw_weekday': 20, 'hw_weekend': 35, 'first': 390, 'last': 1200, 'to_stop': 8},
         '310': {'hw_commute': 15, 'hw_weekday': 25, 'hw_weekend': 35, 'first': 300, 'last': 1350, 'to_stop': 20},
         '340': {'hw_commute': 17, 'hw_weekday': 27, 'hw_weekend': 40, 'first': 280, 'last': 1320, 'to_stop': 12},
-        '4103': {'hw_commute': 20, 'hw_weekday': 40, 'hw_weekend': 40, 'first': 270, 'last': 1380, 'to_stop': 8},
-        '9409': {'hw_commute': 22, 'hw_weekday': 25, 'hw_weekend': 33, 'first': 280, 'last': 1350, 'to_stop': 20},
-        '9507': {'hw_commute': 25, 'hw_weekday': 33, 'hw_weekend': 40, 'first': 310, 'last': 1350, 'to_stop': 20},
+        '4103': {'hw_commute': 15, 'hw_weekday': 40, 'hw_weekend': 40, 'first': 300, 'last': 1380, 'to_stop': 8},
+        '9409': {'hw_commute': 25, 'hw_weekday': 25, 'hw_weekend': 27, 'first': 300, 'last': 1380, 'to_stop': 15},
+        '9507': {'hw_commute': 19, 'hw_weekday': 33, 'hw_weekend': 52, 'first': 280, 'last': 1350, 'to_stop': 8},
     }
 
     for no in ROUTES:

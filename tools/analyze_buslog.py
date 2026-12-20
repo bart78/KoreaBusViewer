@@ -25,7 +25,7 @@ def load(path):
         hol = any(h for _, _, _, h in evs)   # public holiday flag (bit 15)
         days.append({'key': key, 'date': datetime.date(y, m, d), 'wd': wd,
                      'hol': hol, 'events': evs})
-    return sorted(days, key=lambda x: x['key'])
+    return sorted(days, key=lambda x: x['key']), blobs
 
 def match_bus(route_events):
     """Match predicted (t=0) to confirmed (t=1) arrivals of the same bus per route.
@@ -51,7 +51,7 @@ def match_bus(route_events):
     return errors, phantoms, misses
 
 def main(path):
-    days = load(path)
+    days, blobs = load(path)
     weekdays = [d for d in days if d['wd'] < 5 and not d['hol']]
     print(f'Days in NVS: {len(days)} (weekdays: {len(weekdays)})')
     for d in days:

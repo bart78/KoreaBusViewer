@@ -46,6 +46,22 @@ def fmt_minute(minute):
     return f'{minute // 60:02d}:{minute % 60:02d}'
 
 
+def _parse_int(v):
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    s = str(v).strip()
+    if s.startswith('-'):
+        return -int(s[1:]) if s[1:].isdigit() else None
+    return int(s) if s.isdigit() else None
+
+
+def _parse_veh(v):
+    iv = _parse_int(v)
+    return iv if (iv is not None and iv > 0) else -1
+
+
 class Logger:
     def __init__(self, key, station_id, node_id, city_code, routes, outdir):
         self.key = key
@@ -79,24 +95,26 @@ class Logger:
             print(f'{time.strftime("%H:%M:%S", time.localtime(kst_now()))} GBIS fail: {e}')
             return 0
         items = data.get('response', {}).get('msgBody', {}).get('busArrivalList', [])
+        if isinstance(items, dict):
+            items = [items]
         for it in items:
-            no = it.get('routeName')
-            at = it.get('predictTimeSec1')
-            if no is None or at is None:
+            no = _parse_int(it.get('routeName'))
+            at = _parse_int(it.get('predictTimeSec1'))
+            if no is None or no <= 0 or at is None or at < 0:
                 continue
             flag = it.get('flag') or 'PASS'
             if flag in ('STOP', 'WAIT'):
                 continue
             self.pend_add(no, at,
-                          it.get('predictTimeSec2'),
-                          it.get('remainSeatCnt1'),
-                          it.get('vehId1'))
+                          _parse_int(it.get('predictTimeSec2')),
+                          _parse_int(it.get('remainSeatCnt1')),
+                          _parse_veh(it.get('vehId1')))
         return 1
 
     def fetch_tago(self):
         url = (f'https://apis.data.go.kr/1613000/ArvlInfoInqireService/'
                f'getSttnAcctoArvlPrearngeInfoList?serviceKey={self.key}&cityCode={self.city_code}'
-               f'&nodeId={self.node_id}&pageNo=1&numOfRows=20&_type=json')
+               f'&nodeId={self.node_id}&pageNo=1&numOfRows=50&_type=json')
         try:
             data = self.http_get(url)
         except Exception as e:
@@ -106,23 +124,42 @@ class Logger:
         items = (body.get('items') or {}).get('item', [])
         if isinstance(items, dict):
             items = [items]
+        by_no = {}
         for it in items:
-            no = it.get('routeno')
-            at = it.get('arrtime')
-            if no is not None and at is not None:
-                self.pend_add(no, at, None, None, -1)
+            no = _parse_int(it.get('routeno'))
+            at = _parse_int(it.get('arrtime'))
+            if no is not None and no > 0 and at is not None and at >= 0:
+                by_no.setdefault(no, []).append(at)
+        for no, ats in by_no.items():
+            ats.sort()
+            at1 = ats[0]
+            at2 = next((x for x in ats[1:] if x >= at1 + 300), None)
+            self.pend_add(no, at1, at2, None, -1)
         return 1
 
     def pend_add(self, no, at, at2, seats, veh):
         cur = self.pend.get(no)
         if cur is None:
-            self.pend[no] = [at, at2, seats, veh]
+            valid_at2 = at2 if (at2 is not None and at2 > at + 90) else None
+            self.pend[no] = [at, valid_at2, seats, veh]
             return
+        distinct_veh = (veh > 0 and cur[3] > 0 and veh != cur[3])
         if at < cur[0]:
-            cur[0], cur[3] = at, veh
-        if at2 is not None and cur[1] is not None and at2 < cur[1]:
+            if distinct_veh and (cur[1] is None or cur[0] < cur[1]):
+                cur[1] = cur[0]
+            if veh < 0 and cur[3] > 0 and cur[0] - at >= 90:
+                return
+            if veh > 0:
+                cur[3] = veh
+            cur[0] = at
+        else:
+            if distinct_veh and at >= cur[0] + 60 and (cur[1] is None or at < cur[1]):
+                cur[1] = at
+            if cur[3] <= 0 and veh > 0 and at - cur[0] < 120:
+                cur[3] = veh
+        if at2 is not None and at2 > cur[0] + 90 and (cur[1] is None or at2 < cur[1]):
             cur[1] = at2
-        if seats is not None and cur[2] is not None and seats > cur[2]:
+        if seats is not None and seats >= 0 and (cur[2] is None or seats > cur[2]):
             cur[2] = seats
 
     def log_arrival(self, route, arrival_ts, typ):

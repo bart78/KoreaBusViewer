@@ -48,27 +48,56 @@ ALIGN_TOL = 15     # time-anchored alignment match tolerance (minutes)
 MIN_DAY_FRAC = 0.6 # anomaly scoring needs a day at least this complete
 TOLERANCE = 3      # confidence match tolerance (minutes around a slot)
 
+DP_MATCH_BASE = 16000
+
 def aligned_medians(days):
     if not days:
         return []
-    # TIME-ANCHORED alignment: each day's arrivals match the nearest unused
-    # reference point (the longest day's arrivals) within ALIGN_TOL,
-    # one-to-one. Ordinal alignment drifts when day counts vary (capture
-    # noise) and smears evening columns; time-anchoring survives the drift.
+    # ORDER-PRESERVING MONOTONIC DP alignment: matches each day's sorted
+    # arrivals to reference points (the longest day's arrivals) within
+    # ALIGN_TOL (i1 < i2 => j1 < j2), maximizing matched pairs first and
+    # minimizing total |a - ref| second.
     ref = sorted(max(days, key=len))
+    nref = len(ref)
     cols = [[] for _ in ref]
     for d in days:
-        used = [False] * len(ref)
-        for a in d:
-            best, bi = 9999, -1
-            for i, r in enumerate(ref):
-                if not used[i]:
-                    dist = abs(a - r)
-                    if dist < best:
-                        best, bi = dist, i
-            if bi >= 0 and best <= ALIGN_TOL:
-                cols[bi].append(a)
-                used[bi] = True
+        arr = sorted(d)
+        m = len(arr)
+        if m == 0:
+            continue
+        dp_nxt = [0] * (nref + 1)
+        dp_dir = [[1] * nref for _ in range(m)]
+        for i in range(m - 1, -1, -1):
+            dp_cur = [0] * (nref + 1)
+            ai = arr[i]
+            row_dir = dp_dir[i]
+            for j in range(nref - 1, -1, -1):
+                dist = abs(ai - ref[j])
+                best = -1
+                dcode = 1
+                if dist <= ALIGN_TOL:
+                    best = (DP_MATCH_BASE - dist) + dp_nxt[j + 1]
+                    dcode = 0  # match (i, j) — preferred on exact ties
+                if dp_cur[j + 1] > best:
+                    best = dp_cur[j + 1]
+                    dcode = 1  # advance j
+                if dp_nxt[j] > best:
+                    best = dp_nxt[j]
+                    dcode = 2  # advance i
+                dp_cur[j] = best
+                row_dir[j] = dcode
+            dp_nxt = dp_cur
+        i = j = 0
+        while i < m and j < nref:
+            dcode = dp_dir[i][j]
+            if dcode == 0:
+                cols[j].append(arr[i])
+                i += 1
+                j += 1
+            elif dcode == 1:
+                j += 1
+            else:
+                i += 1
     positions = []
     for c in cols:
         if c:
@@ -171,6 +200,27 @@ class RouteModel:
                     if min(abs(m - med) for m in near) <= TOLERANCE:
                         matched += 1
             return matched / total
+
+    def local_confidence(self, daytype, med):
+        """Localized reproducibility within +-90 min of med so evening noise
+        cannot suppress tight morning commuter slots."""
+        slots = self.slots(daytype)
+        ring = self.ring[daytype]
+        if len(ring) < 3 or not slots:
+            return 0
+        matched = 0
+        total = 0
+        for smed, _ in slots:
+            if abs(smed - med) > 90:
+                continue
+            for d in ring:
+                near = [m for m in d if abs(m - smed) <= MERGE_GAP]
+                if not near:
+                    continue
+                total += 1
+                if min(abs(m - smed) for m in near) <= TOLERANCE:
+                    matched += 1
+        return matched / total if total else 0
 
     def slot_quality(self, daytype, med):
         """Same tightness measure, for one slot median (the display gates
